@@ -1,0 +1,23 @@
+# Large artifacts live in the working tree but are NOT tracked by git.
+# (Committing ~8GB of CSVs / model binaries would bloat .git. Use git-lfs
+#  if you later want them versioned.)
+/services/
+/checkpoints/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv*/
+venv/
+
+# Logs / scratch
+*.log
+logs/
+*.tmp
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

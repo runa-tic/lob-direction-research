@@ -1,0 +1,12 @@
+# Core deps for the modeling pipeline. Pin exact versions from the shared CUDA
+# venv with:  pip freeze | grep -iE "torch|numpy|pandas|matplotlib"
+#
+# This repo does NOT ship its own torch install — it reuses the Lucentis/thesis
+# CUDA venv (see README "Setup"). These are listed for reproducibility / a fresh
+# CPU-only environment.
+# Pinned from the CUDA venv used for the recorded results (torch is CUDA 12.8).
+# For a CPU-only box, install plain `torch` instead of the +cu128 build.
+torch==2.11.0+cu128
+numpy==2.4.6
+pandas==3.0.3
+matplotlib==3.10.9
