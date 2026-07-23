@@ -320,7 +320,10 @@ async def collect_binance_mark() -> None:
                 "https://fapi.binance.com/fapi/v1/premiumIndex", timeout=5
             ) as r:
                 return json.loads(r.read())
-        except (urllib.error.URLError, OSError, ValueError):
+        except Exception:
+            # Any fetch error (timeout, IncompleteRead, partial JSON, DNS, ...)
+            # must NOT crash the poller — a transient REST hiccup once took the
+            # whole collector down via asyncio.gather. Return None; caller retries.
             return None
 
     while True:
@@ -363,7 +366,10 @@ async def collect_binance_trades() -> None:
                 f"https://fapi.binance.com/fapi/v1/aggTrades?{q}", timeout=5
             ) as r:
                 return json.loads(r.read())
-        except (urllib.error.URLError, OSError, ValueError):
+        except Exception:
+            # Any fetch error (timeout, IncompleteRead, partial JSON, DNS, ...)
+            # must NOT crash the poller — a transient REST hiccup once took the
+            # whole collector down via asyncio.gather. Return None; caller retries.
             return None
 
     await asyncio.sleep(2)  # let the WS settle first
@@ -410,7 +416,10 @@ async def collect_binance_oi() -> None:
                 f"https://fapi.binance.com/fapi/v1/openInterest?symbol={sym}", timeout=5
             ) as r:
                 return json.loads(r.read())
-        except (urllib.error.URLError, OSError, ValueError):
+        except Exception:
+            # Any fetch error (timeout, IncompleteRead, partial JSON, DNS, ...)
+            # must NOT crash the poller — a transient REST hiccup once took the
+            # whole collector down via asyncio.gather. Return None; caller retries.
             return None
 
     await asyncio.sleep(2)  # let the WS settle before the first poll
