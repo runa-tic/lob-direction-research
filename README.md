@@ -1,30 +1,14 @@
 # LOB Direction Research
 
-Standalone research repo for **short-horizon limit-order-book direction prediction**
-on crypto perpetual futures, using a CNN-LSTM over multi-venue order-book +
-trade-flow features. Split out from the Lucentis project to develop the modeling
-independently and to seed a paper building on the thesis work.
+Research repo for **short-horizon limit-order-book direction prediction** on
+crypto perpetual futures: a CNN-LSTM over multi-venue order-book + trade-flow
+features, evaluated **cost-aware** (fee-adjusted expected PnL, day-based forward
+holdout), with a verified classical OFI baseline for comparison. Continues my
+bachelor's thesis work (spot LOB, cross-asset transfer) toward a write-up.
 
 The headline finding so far: the model learns a **real, out-of-sample-generalizing
 directional edge — but one that is ~3× too small to clear retail taker fees** at a
 10s horizon. See [Findings](#findings-to-date).
-
----
-
-## Relationship to Lucentis
-
-This repo is a **duplicate of the modeling work**, meant to evolve separately.
-Data is collected and live-tested inside Lucentis; the analysis here is a snapshot:
-
-- `model/train_cnn_lstm.py` — copied from the thesis dir (the single source of truth
-  for the architecture, labelling, and metrics).
-- `tools/` — the experiment wrappers (originally Lucentis `atelier/tools/`).
-- `services/inference/recordings/` — full copy of the recorded CSVs (8.1 GB,
-  git-ignored).
-- `checkpoints/` — trained model artifacts (git-ignored).
-
-Re-syncing from Lucentis is just a re-copy of those paths. Live inference / paper
-trading stays in Lucentis.
 
 ---
 
@@ -36,22 +20,26 @@ tools/        retrain.py               # high-level training wrapper (auto-names
               tau_sweep.py             # confidence-threshold (tau) gating sweep
               label_geom_sweep.sh      # horizon x deadband diagonal driver
               lob_collector.py         # standalone multi-venue recorder
+baselines/    ofi_baseline.py          # Cont-Kukanov-Stoikov OFI baseline, self-verifying
 analysis/     eval_ckpt_split.py, plot_training_trajectory.py, audit*.py, ...
-checkpoints/  pool_*.ckpt              # results (git-ignored)
-services/inference/recordings/         # CSV data (git-ignored)
+checkpoints/  pool_*.ckpt              # trained artifacts (git-ignored)
+services/inference/recordings/         # recorded CSV data, ~8 GB (git-ignored)
 ```
+
+Data is recorded by `tools/lob_collector.py` (REST snapshot + WebSocket diff
+depth per venue, plus trade tape, funding, OI and mark price); live inference /
+paper trading happens in a separate private dashboard project and is out of
+scope here.
 
 ## Setup
 
-No torch install ships here — reuse the shared CUDA venv from the Lucentis/thesis
-install (override with `LOB_PY` if it moves):
-
 ```
-PY="C:/Users/Администратор/Desktop/thesis/.venv-cuda/Scripts/python.exe"
+pip install -r requirements.txt
 ```
 
-Always run with `PYTHONIOENCODING=utf-8 PYTHONUTF8=1` (the repo path is non-ASCII).
-For a fresh/CPU environment, `pip install -r requirements.txt`.
+(PyTorch with CUDA recommended for training; set `LOB_PY` to point the tool
+wrappers at a specific interpreter. If your checkout path contains non-ASCII
+characters, run with `PYTHONIOENCODING=utf-8 PYTHONUTF8=1`.)
 
 The tools default to repo-relative paths: `--thesis-dir` → `model/`, recordings →
 `services/inference/recordings/`. So commands below work from the repo root.
@@ -61,7 +49,7 @@ The tools default to repo-relative paths: `--thesis-dir` → `model/`, recording
 **Train** (pooled across assets × venues × dates; auto-names the checkpoint):
 
 ```
-PYTHONIOENCODING=utf-8 PYTHONUTF8=1 "$PY" tools/retrain.py \
+python tools/retrain.py \
   --assets BTC,ETH,SOL --venues binance,mexc,hyperliquid \
   --dates 20260526,20260529 --horizon-ms 10000 --deadband-bp 5 \
   --levels 20 --time-steps 300 --epochs 40 --early-stop 5 \
@@ -73,7 +61,7 @@ PYTHONIOENCODING=utf-8 PYTHONUTF8=1 "$PY" tools/retrain.py \
 **Confidence-threshold (tau) sweep** on a checkpoint (val tail, or a forward day):
 
 ```
-PYTHONIOENCODING=utf-8 PYTHONUTF8=1 "$PY" tools/tau_sweep.py \
+python tools/tau_sweep.py \
   --ckpt checkpoints/<name>.ckpt --assets BTC,ETH,SOL \
   --venues binance,mexc,hyperliquid --date 20260530 --eval-full \
   --horizon-ms 10000 --deadband-bp 5 --levels 20 --time-steps 300 \
@@ -84,6 +72,17 @@ PYTHONIOENCODING=utf-8 PYTHONUTF8=1 "$PY" tools/tau_sweep.py \
 
 ```
 bash tools/label_geom_sweep.sh
+```
+
+**OFI baseline** (Cont–Kukanov–Stoikov order-flow imbalance; verifies itself via
+the contemporaneous-regression signature, then scores forward prediction under
+the same cost-aware metric as the CNN-LSTM):
+
+```
+python baselines/ofi_baseline.py \
+  --assets BTC,ETH,SOL --venues binance,mexc,hyperliquid \
+  --train-dates 20260526,20260529 --holdout-date 20260530 \
+  --levels 10 --ofi-window-ms 1000 --horizon-ms 10000 --deadband-bp 5 --fee-bp 4.4
 ```
 
 ## Data
