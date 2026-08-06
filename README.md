@@ -19,6 +19,7 @@ model/        train_cnn_lstm.py        # CNN-LSTM, LOBDataset, compute_trade_met
 tools/        retrain.py               # high-level training wrapper (auto-names ckpts)
               tau_sweep.py             # confidence-threshold (tau) gating sweep
               label_geom_sweep.sh      # horizon x deadband diagonal driver
+              leadlag_scout.py         # cross-venue lead-lag probe (CPU, read-only)
               lob_collector.py         # standalone multi-venue recorder
 baselines/    ofi_baseline.py          # Cont-Kukanov-Stoikov OFI baseline, self-verifying
 analysis/     eval_ckpt_split.py, plot_training_trajectory.py, audit*.py, ...
@@ -166,6 +167,26 @@ want the high-precision epoch, which `cost_epnl` selects.
    selected and the curve ran on last-epoch weights; it is also input-starved at
    ts=300.
 
+6. **Cross-venue lead–lag is a feed-latency artifact.** Aligned on the local receive
+   clock, binance appeared to lead mexc by 200 ms and hyperliquid by 800 ms
+   (internally consistent: 800 − 200 = 600 = the measured mexc→hyperliquid lead),
+   and adding binance's past return lifted OOS R² on hyperliquid's forward 1 s
+   return from 0.017 to 0.171. But per-venue feed delay — `median(receive_ts −
+   event_ts)` — is binance 371 ms, mexc 476 ms, hyperliquid 838 ms: the *same*
+   rank order and magnitude. Re-aligned on exchange-stamped `event_ts`, **all
+   three peaks collapse to 0 ms** with high contemporaneous correlation (0.89
+   binance–mexc). The venues move together; one feed simply arrives first.
+
+   With a correct baseline — the target venue's own past return **and its own
+   OBI**, since own OBI alone lifts hyperliquid's baseline R² from 0.009 to 0.101 —
+   genuine cross-venue information is **+0.008 to +0.012 R²**, only for the
+   slowest venue, and ~0 for predicting binance from anything.
+
+   Methodological point worth carrying: any multi-venue timing study on
+   self-collected data must state which clock it aligned on and its per-venue feed
+   delays, or its lag estimates are unfalsifiable. Reproduce with
+   `tools/leadlag_scout.py --clock timestamp|event_ts`.
+
 **Working conclusion:** the signal is genuine and generalizes, but is structurally
 ~3× too small for retail taker fees at short horizons. Its realistic role is as a
 **secondary predictor / execution-timing filter** (the win-rate-rises-with-conviction
@@ -182,7 +203,15 @@ behavior is exactly what a veto/timing layer wants), not a standalone trigger.
 
 ## Next
 
-- Finish the label-geometry sweep; expand the grid only if gross-per-trade trends up.
-- If sub-cost holds, pivot to: (a) cross-venue lead–lag (untested, uses existing
-  synchronized 3-venue data), and (b) using this signal as a feature/timing filter in
-  a composite, rather than squeezing the standalone model further.
+Both of the escape routes this project had left are now closed by measurement rather
+than assumption: label geometry (finding 5) and cross-venue lead–lag (finding 6). What
+remains:
+
+- Write up. The methodological findings — cost-aware selection degenerating into a
+  trade-rate minimizer, and lead–lag as a clock artifact — are arguably more portable
+  than the sub-cost result itself, which becomes the case study.
+- If the signal is pursued further, the surviving role is the one finding 2 points at:
+  a **feature / execution-timing filter** inside a composite, not a standalone trigger.
+- Own-book OBI turned out to be a much stronger short-horizon predictor than assumed
+  (finding 6) — worth a dedicated look, since it is already an input feature but has
+  never been isolated.

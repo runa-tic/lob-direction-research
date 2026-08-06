@@ -166,7 +166,17 @@ def main() -> int:
         model = model.to(device)
     ckpt = torch.load(args.ckpt, map_location=device, weights_only=False)
     state_key = "model" if args.use_last_state else "best_state"
-    state = ckpt.get(state_key) or ckpt.get("model")
+    state = ckpt.get(state_key)
+    if state is None:
+        # Falling back silently here turns "training never selected an epoch"
+        # into a plausible-looking table for an unselected model — which is how
+        # the 120s/25bp cell was nearly mis-read on 2026-08-06. Say so loudly.
+        state = ckpt.get("model")
+        if state is not None:
+            print(f"[tau] WARNING: checkpoint has no '{state_key}' — falling back to "
+                  f"LAST-EPOCH weights (best_epoch={ckpt.get('best_epoch')}, "
+                  f"best_score={ckpt.get('best_score')}). No epoch was ever selected; "
+                  f"results below describe an UNSELECTED model.", file=sys.stderr)
     if state is None:
         sys.exit(f"Checkpoint has no '{state_key}' (or 'model') weights.")
     model.load_state_dict(state)

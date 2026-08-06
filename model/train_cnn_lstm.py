@@ -1300,7 +1300,14 @@ def main():
                 if not args.sweep_summary:
                     print(f"prior init: log_prior={log_prior.round(3)}")
 
-            best_score = -1.0
+            # -inf, NOT the -1.0 rejection sentinel used below for epochs under
+            # min_trades_frac. Sharing that value made -1.0 an absolute selection
+            # threshold: a run whose metric never rose above it selected nothing,
+            # incremented no_improve every epoch, and stopped after exactly
+            # --early-stop epochs while leaving best_state=None — after which
+            # tau_sweep.py silently fell back to last-epoch weights. That is what
+            # happened to the 120s/25bp cell on 2026-08-06 (scores -2.53..-1.55).
+            best_score = float("-inf")
             best_epoch = 0
             best_metrics = None
             best_state = None
@@ -1316,6 +1323,11 @@ def main():
                 model.load_state_dict(ckpt["model"])
                 optimizer.load_state_dict(ckpt["optimizer"])
                 best_score = ckpt["best_score"]
+                # Checkpoints written before the -inf fix store -1.0 as the
+                # "nothing selected yet" value; loading it verbatim would
+                # reinstate the absolute -1.0 selection threshold on resume.
+                if best_score == -1.0 and ckpt.get("best_metrics") is None:
+                    best_score = float("-inf")
                 best_epoch = ckpt["best_epoch"]
                 best_metrics = ckpt["best_metrics"]
                 best_state = ckpt["best_state"]
@@ -1395,7 +1407,11 @@ def main():
                     args.min_trades_frac > 0.0
                     and trade_rate < args.min_trades_frac
                 )
-                effective_score = -1.0 if below_min_trades else trade[args.early_stop_metric]
+                # -inf so a rejected epoch can never win, not even against the
+                # initial best_score (which is also -inf): -inf > -inf is False.
+                # A finite sentinel here would be selectable once the initializer
+                # became -inf.
+                effective_score = float("-inf") if below_min_trades else trade[args.early_stop_metric]
 
                 if not args.sweep_summary:
                     print(
