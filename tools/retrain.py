@@ -87,6 +87,15 @@ def main() -> int:
                    choices=["epnl", "win_rate", "cost_epnl"])
     p.add_argument("--fee-bp", type=float, default=4.4,
                    help="Round-trip taker fee in bp, used by the cost_epnl metric.")
+    p.add_argument("--min-trades-frac", type=float, default=0.0,
+                   help="Floor on val trade_rate for an epoch to be eligible for selection. "
+                        "Needed with --early-stop-metric cost_epnl: when nothing clears the fee, "
+                        "cost_epnl = pnl_bp - trade_rate*fee_bp is dominated by the fee term "
+                        "(20-100x larger here), so ranking by it is identical to ranking by "
+                        "inverse trade_rate and its optimum is the do-nothing model. Observed "
+                        "2026-08-05: 26 epochs walked trade_rate 0.387 -> 0.026 with cost_epnl "
+                        "'improving' monotonically to -0.109 while gross fell 0.089 -> 0.003bp. "
+                        "A floor (~0.05) disqualifies those epochs. 0.0 = off (trainer default).")
     p.add_argument("--no-augment", action="store_true", help="Disable bid-ask flip augmentation.")
     p.add_argument("--no-prior-init", action="store_true",
                    help="Skip log-prior init of the output bias (default initializes — recommended).")
@@ -200,6 +209,7 @@ def main() -> int:
         "--early-stop", str(args.early_stop),
         "--early-stop-metric", args.early_stop_metric,
         "--fee-bp", str(args.fee_bp),
+        "--min-trades-frac", str(args.min_trades_frac),
         "--save-ckpt", str(ckpt_path),
     ]
     if val_csv_paths:
@@ -223,6 +233,9 @@ def main() -> int:
         for c in val_csv_paths:
             print(f"  - {c}")
     print(f"horizon     : {h_s}s   deadband: {args.deadband_bp}bp")
+    print(f"selection   : {args.early_stop_metric}  fee={args.fee_bp}bp  "
+          f"min_trades_frac={args.min_trades_frac}"
+          f"{'  <-- NO FLOOR: cost_epnl will favour inactivity' if args.min_trades_frac <= 0 and args.early_stop_metric == 'cost_epnl' else ''}")
     print(f"levels x ts : {args.levels} x {args.time_steps}  (= {args.time_steps * args.time_step_ms / 1000:.1f}s LOB window)")
     print(f"checkpoint  : {ckpt_path}")
     print(f"resume from : {args.resume_ckpt or '<ground zero>'}")

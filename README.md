@@ -113,6 +113,21 @@ Mid-price cadence (the structural backdrop): the mid moves only every ~0.7–2 s
 *volume* and selects busy, low-precision epochs; for confidence-gated deployment we
 want the high-precision epoch, which `cost_epnl` selects.
 
+> ⚠️ **`cost_epnl` is only a quality metric while gross is comparable to the fee term.**
+> Once `pnl_bp` ≪ `trade_rate × fee_bp` (here: 20–100× smaller), the fee term dominates
+> and ranking by `cost_epnl` becomes *exactly* ranking by inverse `trade_rate` — its
+> optimum is the do-nothing model. An unfloored run walked 26 epochs from trade_rate
+> 0.387 to 0.026 with `cost_epnl` "improving" the whole way, selecting epochs with
+> win/loss ratios below 1.0. Use `--min-trades-frac` (0.05 default in the sweep) to
+> disqualify inactive epochs — but note the optimum then sits just above the floor, so
+> **the floor is a selection knob** and must be held constant across compared runs.
+>
+> Known related defect: `best_score` initializes to `-1.0`, the same value used for
+> floor rejection, making −1.0 an absolute selection threshold; a run that never clears
+> it selects nothing, stops after exactly `--early-stop` epochs, and leaves
+> `best_state: None` — after which `tau_sweep.py` silently falls back to last-epoch
+> weights. Initialize to `-inf` with a distinct rejection sentinel to fix.
+
 ## Findings to date
 
 1. **Baseline (10s / 5bp, book-only).** Real directional skill (win 1.3% vs loss
@@ -127,10 +142,29 @@ want the high-precision epoch, which `cost_epnl` selects.
    gross-per-trade ~10–15% at conviction, lowers loss-rate, and the edge is *larger*
    OOS than in-sample. Still ~3.3× short of the fee. Order flow is real signal but
    not a fix for tradability.
-5. **Label geometry (in progress).** Sweeping horizon × deadband (30s/10bp,
-   60s/15bp, 120s/25bp) to test whether targeting *bigger* moves grows
-   gross-per-trade toward the fee. Central tension: wider deadband → rarer
-   directional events → harder to learn.
+5. **Label geometry — widening labels makes it worse, not better.** Swept horizon ×
+   deadband and tau-swept each cell on the unseen day. Gross-per-trade (`pnl_bp /
+   trade_rate`, the number that must beat the 4.4 bp fee):
+
+   | geometry | @ τ=0 | @ max τ | vs fee |
+   |---|---|---|---|
+   | 10s / 5bp | 0.38 bp | ~1.5 bp **rising** | ~3× short |
+   | 30s / 10bp | 0.130 bp | 0.100 bp falling | 34–44× short |
+   | 60s / 15bp | −0.0014 bp | −0.041 bp | **negative gross** |
+   | 120s / 25bp | 0.159 bp | 0.089 bp falling | ~28–49× short |
+
+   Targeting bigger moves *shrinks* per-trade edge, and conviction gating — the one
+   lever that worked at 10s/5bp — inverts everywhere else. Directional skill is not
+   the problem: 30s/10bp posts a 3.0 out-of-sample win/loss ratio against the
+   baseline's 1.7. The driver is in-deadband "neutral" trades, which bleed and grow
+   more numerous as the deadband widens. At wide labels win/loss ratio and P&L
+   decouple entirely (epochs at 23:1 and 29:1 with *negative* gross).
+
+   *Caveats:* checkpoints were selected by `cost_epnl`, which degenerates into a
+   trade-rate minimizer when nothing is near the fee (see Metrics). The 120s/25bp
+   row is weakest — its validation split contained zero "up" labels, so nothing was
+   selected and the curve ran on last-epoch weights; it is also input-starved at
+   ts=300.
 
 **Working conclusion:** the signal is genuine and generalizes, but is structurally
 ~3× too small for retail taker fees at short horizons. Its realistic role is as a
