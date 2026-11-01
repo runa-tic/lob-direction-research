@@ -10,6 +10,22 @@ The headline finding so far: the model learns a **real, out-of-sample-generalizi
 directional edge — but one that is ~3× too small to clear retail taker fees** at a
 10s horizon. See [Findings](#findings-to-date).
 
+### At a glance
+
+| Question | Answer (measured, ~30 h of BTC/ETH/SOL perps on Binance, MEXC, Hyperliquid) |
+|---|---|
+| Is there a directional signal? | Yes. Win 1.3% vs loss 0.6% ungated, and it holds on a fully unseen day (3.1% vs 1.8%). |
+| Is it tradable as a taker? | No. Gross edge plateaus at ~1.5 bp per trade with confidence gating, against a 4.4 bp round-trip fee. |
+| Does trade-flow data help? | Modestly: +10–15% gross per trade at conviction, still ~3.3× short of the fee. |
+| Do wider labels (longer horizon, bigger moves) fix it? | No. Per-trade edge shrinks and goes negative at 60s/15bp. |
+| Does one venue lead the others? | No. The apparent 200–800 ms lead is per-venue feed latency; on exchange timestamps all lags collapse to 0 ms. |
+| What's the honest use for it? | An execution-timing / veto filter inside a composite, not a standalone trigger. |
+
+Two methodological results carry beyond this dataset: a fee-aware selection metric
+silently turns into a trade-rate minimizer once the edge is far below the fee
+([Metrics](#metrics)), and any multi-venue timing study on self-collected data has to
+state its clock and per-venue feed delays ([finding 6](#findings-to-date)).
+
 ---
 
 ## Layout
