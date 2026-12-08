@@ -80,6 +80,17 @@ def main() -> int:
     p.add_argument("--features",
                    default="spread,obi,depth_imbalance,microprice,vol,ema,rsi,funding,oi,mark")
     p.add_argument("--trade-window-ms", type=int, default=1000)
+    p.add_argument("--feature-scale", default="raw", choices=["raw", "bp"],
+                   help="Scale of the relative-price channels the ckpt was trained on. "
+                        "Checkpoints saved before this option existed are 'raw'.")
+    p.add_argument("--trade-clock", default="local", choices=["local", "event"],
+                   help="Trade-tape clock the ckpt was trained on (see train_cnn_lstm.py).")
+    p.add_argument("--trade-delay-ms", default=None,
+                   help="Feed delay for --trade-clock event: one number or 'venue:ms,...'.")
+    p.add_argument("--ignore-ckpt-config", action="store_true",
+                   help="Evaluate even if these arguments disagree with the input "
+                        "pipeline stored in the checkpoint. The numbers are then "
+                        "not a measurement of the trained model.")
     p.add_argument("--fee-bp", type=float, default=4.4)
     p.add_argument("--train-frac", type=float, default=0.7,
                    help="Same split as training; the eval set is the last 1-train_frac of each file.")
@@ -127,6 +138,23 @@ def main() -> int:
     features = [f.strip() for f in args.features.split(",") if f.strip()]
     horizon_steps = args.horizon_ms // args.time_step_ms
 
+    # Check the input pipeline against the checkpoint before the slow feature load.
+    # A checkpoint with no stored config predates --feature-scale / --trade-clock
+    # and is read as raw / local, so pointing the new modes at it is refused too.
+    ckpt_cfg = torch.load(args.ckpt, map_location="cpu", weights_only=False).get("config")
+    diffs = T.config_mismatches(ckpt_cfg, args)
+    if ckpt_cfg is None:
+        print("[tau] checkpoint stores no input config (saved before it was recorded); "
+              "treating it as --feature-scale raw --trade-clock local.", file=sys.stderr)
+    if diffs:
+        msg = ("[tau] arguments disagree with the checkpoint's input pipeline:\n  "
+               + "\n  ".join(diffs))
+        if not args.ignore_ckpt_config:
+            sys.exit(msg + "\nMatch the arguments to the checkpoint, or pass "
+                           "--ignore-ckpt-config to evaluate anyway.")
+        print(msg + "\n[tau] --ignore-ckpt-config set: continuing; these numbers do "
+                    "not measure the trained model.", file=sys.stderr)
+
     # Identical feature/label pipeline to training (price_norm=mid, volume_norm=log
     # are stateless, so train_frac here only affects zscore stats — which we don't use).
     items = T.load_multi_features(
@@ -134,6 +162,8 @@ def main() -> int:
         args.price_norm, args.volume_norm, False, 1e-5, 1e-3, features,
         args.vol_window, args.ema_span, args.rsi_period,
         train_frac=args.train_frac, trade_window_ms=args.trade_window_ms,
+        feature_scale=args.feature_scale, trade_clock=args.trade_clock,
+        trade_delay_ms=args.trade_delay_ms,
     )
 
     # Reproduce the pooled-training val split: last 1-train_frac of each file.

@@ -28,6 +28,90 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset, Subset
 
 
+# Feature-pipeline switches. The first value of each is the behaviour of every
+# checkpoint saved before the switch existed, so a checkpoint with no stored
+# config is read as having used it.
+FEATURE_SCALES = ("raw", "bp")
+TRADE_CLOCKS = ("local", "event")
+FLIP_SPECS = ("fixed", "legacy")
+
+# Channels that hold a relative price or a rate. Under --feature-scale bp they are
+# expressed in basis points; sizes, imbalances, rsi and trade_vol are already O(1)
+# and are left alone.
+BP_SCALED_FEATURES = (
+    "spread", "microprice", "vol", "ema", "funding", "oi", "mark", "trade_vwap",
+)
+
+# What a bid-ask mirror does to each optional feature. Anything not listed is
+# symmetric (spread, vol, oi, trade_vol) and passes through unchanged.
+FLIP_NEGATE = (
+    "depth_imbalance", "obi", "microprice", "ema", "funding", "mark",
+    "trade_imb", "trade_vwap",
+)
+FLIP_COMPLEMENT = ("rsi",)  # rsi/100 lies in [0, 1]; its mirror is 1 - rsi
+# The pre-fix spec: microprice, ema and rsi were treated as symmetric.
+FLIP_NEGATE_LEGACY = (
+    "depth_imbalance", "obi", "funding", "mark", "trade_imb", "trade_vwap",
+)
+OPTIONAL_FEATURE_ORDER = (
+    "depth_imbalance", "spread", "obi", "microprice", "vol", "ema", "rsi",
+    "funding", "oi", "mark", "trade_imb", "trade_vol", "trade_vwap",
+)
+
+# The arguments that fix how inputs and labels are built. They are saved in every
+# new checkpoint so an evaluation can refuse a mismatch.
+CONFIG_KEYS = (
+    "levels", "time_steps", "time_step_ms", "price_norm", "volume_norm",
+    "features", "feature_scale", "vol_window", "ema_span", "rsi_period",
+    "trade_window_ms", "trade_clock", "trade_delay_ms",
+)
+# Recorded for the record only; not compared at evaluation time.
+CONFIG_INFO_KEYS = (
+    "horizon_ms", "deadband_bp", "flip_spec", "augment", "class_weights",
+    "early_stop_metric", "min_delta", "min_trades_frac", "fee_bp", "seed", "lr",
+    "batch_size",
+)
+
+
+def _norm_features(value) -> str:
+    """Canonical form of a feature list for comparison: order and spacing ignored."""
+    if isinstance(value, str):
+        value = value.split(",")
+    return ",".join(sorted(f.strip() for f in value if f and f.strip()))
+
+
+def run_config(args) -> dict:
+    """The input-defining arguments of a run, as plain values for a checkpoint."""
+    cfg = {}
+    for key in CONFIG_KEYS + CONFIG_INFO_KEYS:
+        if not hasattr(args, key):
+            continue
+        value = getattr(args, key)
+        cfg[key] = _norm_features(value) if key == "features" else value
+    return cfg
+
+
+def config_mismatches(saved, args) -> List[str]:
+    """Differences between a checkpoint's stored config and the current arguments.
+
+    A checkpoint with no stored config predates these switches, so it is read as
+    the first value of each: raw scale, local trade clock.
+    """
+    legacy = {"feature_scale": FEATURE_SCALES[0], "trade_clock": TRADE_CLOCKS[0],
+              "trade_delay_ms": None}
+    saved = saved if saved is not None else legacy
+    out = []
+    for key in CONFIG_KEYS:
+        if key not in saved or not hasattr(args, key):
+            continue
+        want, have = saved[key], getattr(args, key)
+        if key == "features":
+            want, have = _norm_features(want), _norm_features(have)
+        if want != have:
+            out.append(f"{key}: checkpoint={want!r} now={have!r}")
+    return out
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train CNN-LSTM on LOB CSV.")
     p.add_argument("--csv", required=False, help="Path to LOB CSV.")
@@ -143,6 +227,15 @@ def parse_args() -> argparse.Namespace:
         help="Stop if no val_win_rate improvement for this many epochs.",
     )
     p.add_argument(
+        "--min-delta",
+        type=float,
+        default=1e-6,
+        help="Smallest gain in the selection metric that counts as a new best epoch. "
+             "The default keeps the historical behaviour, where noise-level gains "
+             "reset the early-stop counter; set it near the metric's epoch-to-epoch "
+             "noise to stop that.",
+    )
+    p.add_argument(
         "--min-trades-frac",
         type=float,
         default=0.0,
@@ -176,6 +269,36 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--trade-window-ms", type=int, default=1000,
                    help="Trailing wall-clock window (ms) for trade-flow features "
                         "(trade_imb/trade_vol/trade_vwap).")
+    p.add_argument(
+        "--feature-scale",
+        default="raw",
+        choices=FEATURE_SCALES,
+        help="Units of the relative-price channels. 'raw' = fractions computed in "
+             "float32, the scale every checkpoint saved before this option was "
+             "trained on. 'bp' = the same quantities in basis points, computed in "
+             "float64 and cast at the end, which puts price offsets, spread, "
+             "microprice, vol, ema, funding, oi, mark and trade_vwap on the same "
+             "order of magnitude as the size and imbalance channels. Evaluate a "
+             "checkpoint with the scale it was trained on.",
+    )
+    p.add_argument(
+        "--trade-clock",
+        default="local",
+        choices=TRADE_CLOCKS,
+        help="Which trade-tape clock the trade-flow window uses. 'local' = the "
+             "recorder's write time (historical behaviour). 'event' = the exchange "
+             "trade time plus --trade-delay-ms, an emulation of a streamed tape for "
+             "recordings whose tape was polled in batches. It is not look-ahead-free "
+             "unless the delay is at least the real feed latency.",
+    )
+    p.add_argument(
+        "--trade-delay-ms",
+        default=None,
+        help="Feed delay added to the exchange trade time under --trade-clock event. "
+             "One number for every file, or a per-venue list such as "
+             "'binance:400,mexc:500'; a venue the list leaves out keeps the local "
+             "clock. Required with --trade-clock event; no default.",
+    )
     p.add_argument("--vol-window", type=int, default=50)
     p.add_argument("--ema-span", type=int, default=20)
     p.add_argument("--rsi-period", type=int, default=14)
@@ -195,6 +318,15 @@ def parse_args() -> argparse.Namespace:
         "--augment",
         action="store_true",
         help="Apply bid-ask flip augmentation to training batches.",
+    )
+    p.add_argument(
+        "--flip-spec",
+        default="fixed",
+        choices=FLIP_SPECS,
+        help="Which features the bid-ask flip mirrors. 'fixed' also mirrors "
+             "microprice and ema (negated) and rsi (1 - rsi). 'legacy' leaves those "
+             "three unflipped while the label is flipped, as every run before this "
+             "option did; use it only to reproduce those runs.",
     )
     p.add_argument(
         "--early-stop-metric",
@@ -304,8 +436,10 @@ def compute_rsi(series: np.ndarray, period: int) -> np.ndarray:
 
 def build_flip_spec(
     features: List[str],
-) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]], List[int]]:
-    """Return (swap_pairs, swap_negate_pairs, negate_channels) for bid-ask flip augmentation.
+    flip_spec: str = "fixed",
+) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]], List[int], List[int]]:
+    """Return (swap_pairs, swap_negate_pairs, negate_channels, complement_channels)
+    for bid-ask flip augmentation.
 
     Channel layout mirrors load_features append order:
       0: bid_px, 1: bid_sz, 2: ask_px, 3: ask_sz,
@@ -317,47 +451,59 @@ def build_flip_spec(
     sign convention stays correct after the flip.
 
     Size channels (1, 3) are always positive — plain swap is sufficient.
-    Asymmetric scalar features (depth_imbalance, obi, funding, mark) negate in place:
-    their sign encodes direction (book imbalance, long/short funding pressure, perp
-    premium), so a mirrored book must flip their sign to stay self-consistent.
-    Symmetric features (spread, microprice, vol, ema, rsi, oi) are unchanged —
+    Directional scalar features negate in place: their sign encodes direction, so
+    a mirrored book must flip it to stay self-consistent. That is depth_imbalance,
+    obi, funding, mark, and also microprice and ema: reflecting the book about the
+    mid sends the microprice to 2*mid - micro and the price path's EMA deviation to
+    its negative. rsi/100 is directional too but lives in [0, 1], so its mirror is
+    the complement 1 - rsi. Symmetric features (spread, vol, oi) are unchanged —
     oi is a relative *change* magnitude, direction-agnostic.
 
     Trade-flow features mirror the same rule: trade_imb (signed order-flow
     imbalance) and trade_vwap (taker VWAP deviation from mid) are directional →
     negate on flip; trade_vol (total traded volume) is a magnitude → unchanged.
 
-    The feature order below MUST match the append order in load_features.
+    flip_spec="legacy" reproduces the spec used before microprice, ema and rsi were
+    mirrored: those three stayed as they were while the label flipped. Keep it for
+    reproducing earlier runs only.
+
+    The feature order (OPTIONAL_FEATURE_ORDER) MUST match the append order in
+    load_features.
     """
+    if flip_spec not in FLIP_SPECS:
+        raise ValueError(f"flip_spec must be one of {FLIP_SPECS}, got {flip_spec!r}")
+    negate = FLIP_NEGATE if flip_spec == "fixed" else FLIP_NEGATE_LEGACY
+    complement = FLIP_COMPLEMENT if flip_spec == "fixed" else ()
     swap_pairs = [(1, 3)]        # bid_sz ↔ ask_sz: plain swap (sizes always positive)
     swap_negate_pairs = [(0, 2)] # bid_px ↔ ask_px: swap + negate (sign encodes side of mid)
     negate_channels: List[int] = []
+    complement_channels: List[int] = []
     ch = 4
-    feat_set = set(features)
-    for feat in ["depth_imbalance", "spread", "obi", "microprice", "vol", "ema", "rsi",
-                 "funding", "oi", "mark", "trade_imb", "trade_vol", "trade_vwap"]:
+    feat_set = {f.strip() for f in features}
+    for feat in OPTIONAL_FEATURE_ORDER:
         if feat in feat_set:
-            if feat in ("depth_imbalance", "obi", "funding", "mark",
-                        "trade_imb", "trade_vwap"):
+            if feat in negate:
                 negate_channels.append(ch)
+            elif feat in complement:
+                complement_channels.append(ch)
             ch += 1
-    return swap_pairs, swap_negate_pairs, negate_channels
+    return swap_pairs, swap_negate_pairs, negate_channels, complement_channels
 
 
-def bid_ask_flip_batch(
+def apply_flip(
     x: torch.Tensor,
     y: torch.Tensor,
+    mask: torch.Tensor,
     swap_pairs: List[Tuple[int, int]],
     swap_negate_pairs: List[Tuple[int, int]],
     negate_channels: List[int],
+    complement_channels: List[int] = (),
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Flip bid and ask sides for a random half of the batch.
+    """Mirror bid and ask for the samples selected by a boolean mask.
 
-    x: (B, T, C, L) — feature tensor already on device
-    y: (B,)          — class labels {0=down, 1=flat, 2=up}
-    Returns modified (x, y) clones; originals are not mutated.
+    x: (B, T, C, L), y: (B,) class labels {0=down, 1=flat, 2=up}, mask: (B,) bool.
+    Returns modified clones; the inputs are not mutated.
     """
-    mask = torch.rand(x.size(0), device=x.device) < 0.5
     if not mask.any():
         return x, y
     x = x.clone()
@@ -369,11 +515,55 @@ def bid_ask_flip_batch(
         tmp = x[mask, :, i, :].clone()
         x[mask, :, i, :] = -x[mask, :, j, :]
         x[mask, :, j, :] = -tmp
-    for c in negate_channels:                        # asymmetric scalars: negate
+    for c in negate_channels:                        # directional scalars: negate
         x[mask, :, c, :] = -x[mask, :, c, :]
+    for c in complement_channels:                    # [0, 1] oscillators: 1 - x
+        x[mask, :, c, :] = 1.0 - x[mask, :, c, :]
     y = y.clone()
     y[mask] = 2 - y[mask]  # 0↔2, flat(1) is self-inverse
     return x, y
+
+
+def bid_ask_flip_batch(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    swap_pairs: List[Tuple[int, int]],
+    swap_negate_pairs: List[Tuple[int, int]],
+    negate_channels: List[int],
+    complement_channels: List[int] = (),
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Flip bid and ask sides for a random half of the batch.
+
+    x: (B, T, C, L) — feature tensor already on device
+    y: (B,)          — class labels {0=down, 1=flat, 2=up}
+    Returns modified (x, y) clones; originals are not mutated.
+    """
+    mask = torch.rand(x.size(0), device=x.device) < 0.5
+    return apply_flip(
+        x, y, mask, swap_pairs, swap_negate_pairs, negate_channels, complement_channels
+    )
+
+
+def resolve_trade_delay(spec, path: str):
+    """Delay in ms for one recording file from a --trade-delay-ms value.
+
+    The value is one number for every file, or a per-venue list such as
+    'binance:400,mexc:500', matched on the '{venue}_' prefix of the file name.
+    Returns None when no value was given, and also for a file whose venue a
+    per-venue list does not name: that venue keeps the recorder's clock, which is
+    the right reading for a venue whose tape was streamed, not polled.
+    """
+    if spec is None or str(spec).strip() == "":
+        return None
+    spec = str(spec).strip()
+    if ":" not in spec:
+        return int(spec)
+    name = Path(path).name.lower()
+    for part in spec.split(","):
+        venue, _, ms = part.partition(":")
+        if venue.strip() and name.startswith(venue.strip().lower().replace("-", "") + "_"):
+            return int(ms)
+    return None
 
 
 def choose_deadband(
@@ -462,7 +652,29 @@ def load_features(
     rsi_period: int,
     train_frac: float = 1.0,
     trade_window_ms: int = 1000,
+    feature_scale: str = "raw",
+    trade_clock: str = "local",
+    trade_delay_ms=None,
 ) -> Tuple[np.ndarray, np.ndarray]:
+    if feature_scale not in FEATURE_SCALES:
+        raise ValueError(f"feature_scale must be one of {FEATURE_SCALES}, got {feature_scale!r}")
+    if trade_clock not in TRADE_CLOCKS:
+        raise ValueError(f"trade_clock must be one of {TRADE_CLOCKS}, got {trade_clock!r}")
+    # raw: float32 arithmetic on fractions, exactly as before this switch existed.
+    # bp:  float64 arithmetic, relative prices and rates in basis points, cast to
+    #      float32 per channel. float64 matters as much as the unit: at a price of
+    #      1e5 a float32 holds prices to about 0.004, which is several percent of a
+    #      one-tick half-spread, so top-of-book offsets, spread and microprice are
+    #      visibly quantised on the raw path.
+    bp = feature_scale == "bp"
+    ft = np.float64 if bp else np.float32
+
+    def _rel(x):
+        return x * 1e4 if bp else x
+
+    def _ch(x):
+        return x.astype(np.float32) if bp else x
+
     df = pd.read_csv(path)
     if "snapshot_ok" in df.columns:
         df = df[df["snapshot_ok"] == 1]
@@ -485,11 +697,11 @@ def load_features(
     df = df.replace([np.inf, -np.inf], np.nan)
     df = df.dropna(subset=required).reset_index(drop=True)
 
-    mid = df["mid"].to_numpy(dtype=np.float32)
-    bid_px_v = df[bid_px].to_numpy(dtype=np.float32)
-    ask_px_v = df[ask_px].to_numpy(dtype=np.float32)
-    bid_sz_v = df[bid_sz].to_numpy(dtype=np.float32).copy()
-    ask_sz_v = df[ask_sz].to_numpy(dtype=np.float32).copy()
+    mid = df["mid"].to_numpy(dtype=ft)
+    bid_px_v = df[bid_px].to_numpy(dtype=ft)
+    ask_px_v = df[ask_px].to_numpy(dtype=ft)
+    bid_sz_v = df[bid_sz].to_numpy(dtype=ft).copy()
+    ask_sz_v = df[ask_sz].to_numpy(dtype=ft).copy()
 
     if kalman:
         mid = kalman_1d(mid, kalman_q, kalman_r)
@@ -499,8 +711,8 @@ def load_features(
 
     # Price normalization
     if price_norm == "mid":
-        bid_px_n = bid_px_v / mid[:, None] - 1.0
-        ask_px_n = ask_px_v / mid[:, None] - 1.0
+        bid_px_n = _rel(bid_px_v / mid[:, None] - 1.0)
+        ask_px_n = _rel(ask_px_v / mid[:, None] - 1.0)
     else:
         bid_px_n = bid_px_v
         ask_px_n = ask_px_v
@@ -522,14 +734,14 @@ def load_features(
         ask_sz_n = ask_sz_v
 
     # Base channels
-    channels = [bid_px_n, bid_sz_n, ask_px_n, ask_sz_n]
+    channels = [_ch(bid_px_n), _ch(bid_sz_n), _ch(ask_px_n), _ch(ask_sz_n)]
 
     feats_to_add = {f.strip() for f in features if f.strip()}
     eps = 1e-12
 
     if "depth_imbalance" in feats_to_add:
         imb = (bid_sz_v - ask_sz_v) / (bid_sz_v + ask_sz_v + eps)
-        channels.append(imb)
+        channels.append(_ch(imb))
 
     best_bid = bid_px_v[:, 0]
     best_ask = ask_px_v[:, 0]
@@ -537,34 +749,34 @@ def load_features(
 
     if "spread" in feats_to_add:
         spread_rel = spread / (mid + eps)
-        channels.append(repeat_scalar_feature(spread_rel, levels))
+        channels.append(repeat_scalar_feature(_ch(_rel(spread_rel)), levels))
 
     if "obi" in feats_to_add:
         bid_depth = bid_sz_v.sum(axis=1)
         ask_depth = ask_sz_v.sum(axis=1)
         obi = (bid_depth - ask_depth) / (bid_depth + ask_depth + eps)
-        channels.append(repeat_scalar_feature(obi, levels))
+        channels.append(repeat_scalar_feature(_ch(obi), levels))
 
     if "microprice" in feats_to_add:
         bid_sz1 = bid_sz_v[:, 0]
         ask_sz1 = ask_sz_v[:, 0]
         micro = (best_ask * bid_sz1 + best_bid * ask_sz1) / (bid_sz1 + ask_sz1 + eps)
         micro_rel = micro / (mid + eps) - 1.0
-        channels.append(repeat_scalar_feature(micro_rel, levels))
+        channels.append(repeat_scalar_feature(_ch(_rel(micro_rel)), levels))
 
     if "vol" in feats_to_add:
         logret = np.diff(np.log(mid + eps), prepend=np.log(mid[0] + eps))
-        vol = pd.Series(logret).rolling(vol_window).std().to_numpy(dtype=np.float32)
-        channels.append(repeat_scalar_feature(vol, levels))
+        vol = pd.Series(logret).rolling(vol_window).std().to_numpy(dtype=ft)
+        channels.append(repeat_scalar_feature(_ch(_rel(vol)), levels))
 
     if "ema" in feats_to_add:
         # adjust=False makes this purely recursive: y[t] = α·x[t] + (1-α)·y[t-1].
         # So y[t] depends only on x[0..t] — no leakage from future rows, even
         # though we compute it on the full series here. (Same is true for RSI
         # below, which also uses ewm(adjust=False).)
-        ema = pd.Series(mid).ewm(span=ema_span, adjust=False).mean().to_numpy(dtype=np.float32)
+        ema = pd.Series(mid).ewm(span=ema_span, adjust=False).mean().to_numpy(dtype=ft)
         ema_rel = (mid - ema) / (mid + eps)
-        channels.append(repeat_scalar_feature(ema_rel, levels))
+        channels.append(repeat_scalar_feature(_ch(_rel(ema_rel)), levels))
 
     if "rsi" in feats_to_add:
         rsi = compute_rsi(mid, rsi_period) / 100.0
@@ -584,14 +796,15 @@ def load_features(
                 f"Use perp recordings that carry the aux columns, or drop '{feat}' "
                 f"from --features."
             )
-        return df[col].to_numpy(dtype=np.float32)
+        return df[col].to_numpy(dtype=ft)
 
     if "funding" in feats_to_add:
         # Funding rate is already a small signed rate (~1e-4). Its sign encodes
-        # directional positioning pressure (positive = longs pay shorts). Used raw;
-        # the network scales it via the first conv/linear weights.
+        # directional positioning pressure (positive = longs pay shorts). Used raw
+        # under --feature-scale raw, where the first conv has to scale it up from
+        # ~1e-4 on its own; in basis points under --feature-scale bp.
         funding = _require_col("funding_rate", "funding")
-        channels.append(repeat_scalar_feature(funding, levels))
+        channels.append(repeat_scalar_feature(_ch(_rel(funding)), levels))
 
     if "oi" in feats_to_add:
         # Open-interest LEVEL is huge, non-stationary, and venue-scaled — unusable
@@ -606,14 +819,14 @@ def load_features(
         oi_rel = np.zeros_like(oi_raw)
         if oi_raw.shape[0] > w:
             oi_rel[w:] = oi_raw[w:] / (oi_raw[:-w] + eps) - 1.0
-        channels.append(repeat_scalar_feature(oi_rel, levels))
+        channels.append(repeat_scalar_feature(_ch(_rel(oi_rel)), levels))
 
     if "mark" in feats_to_add:
         # Mark vs mid = perp basis (rich/cheap to its index). Mid-relative like
         # microprice; sign encodes premium (+) vs discount (-).
         mark = _require_col("mark_price", "mark")
         mark_rel = mark / (mid + eps) - 1.0
-        channels.append(repeat_scalar_feature(mark_rel, levels))
+        channels.append(repeat_scalar_feature(_ch(_rel(mark_rel)), levels))
 
     # ── Trade-flow (order-flow) signals from the trade tape ──────────────────
     # Aggregated from the sibling trades CSV ({venue}_{sym}_trades_{date}.csv),
@@ -650,8 +863,35 @@ def load_features(
                 raise ValueError(
                     f"Trade tape '{trades_path}' missing required column '{col}'."
                 )
-        tdf = tdf.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
-        t_ts = tdf["timestamp"].to_numpy(dtype=np.int64)
+        clock_col = "timestamp"
+        delay = None
+        if trade_clock == "event":
+            # The recorder stamps a trade with its own write time. Where the tape
+            # was polled (Binance: one REST call a second), that stamp is up to a
+            # poll interval late and trades arrive in lumps. Re-time each trade to
+            # the exchange's trade time plus a stated feed delay, which is when a
+            # streamed tape would have delivered it. This is an emulation: it is
+            # free of look-ahead only if the delay is at least the real latency.
+            if trade_delay_ms is None or str(trade_delay_ms).strip() == "":
+                raise ValueError(
+                    "trade_clock='event' needs --trade-delay-ms (the feed delay to add "
+                    "to the exchange trade time); there is no default."
+                )
+            # None here means a per-venue list that leaves this file's venue out:
+            # that venue keeps the recorder's clock.
+            delay = resolve_trade_delay(trade_delay_ms, path)
+        if delay is not None:
+            if delay < 0:
+                raise ValueError("--trade-delay-ms must not be negative.")
+            if "event_ts" not in tdf.columns:
+                raise ValueError(
+                    f"Trade tape '{trades_path}' has no 'event_ts' column; "
+                    "trade_clock='event' cannot be used with it."
+                )
+            tdf["_arrival"] = tdf["event_ts"].astype(np.int64) + int(delay)
+            clock_col = "_arrival"
+        tdf = tdf.sort_values(clock_col, kind="mergesort").reset_index(drop=True)
+        t_ts = tdf[clock_col].to_numpy(dtype=np.int64)
         t_sz = tdf["sz"].to_numpy(dtype=np.float64)
         t_px = tdf["px"].to_numpy(dtype=np.float64)
         is_buy = tdf["side"].to_numpy().astype(str) == "buy"
@@ -683,10 +923,13 @@ def load_features(
             # Taker VWAP deviation from mid (mid-relative, like microprice). Empty
             # windows → vwap == mid → 0 deviation. Sign encodes aggressor pressure.
             vwap = np.where(tot_v > 0, pxsz_v / (tot_v + eps), mid)
-            vwap_rel = (vwap / (mid + eps) - 1.0).astype(np.float32)
+            vwap_rel = _rel(vwap / (mid + eps) - 1.0).astype(np.float32)
             channels.append(repeat_scalar_feature(vwap_rel, levels))
 
     feats = np.stack(channels, axis=1).astype(np.float32)
+    # Labels are built from mid downstream. Hand it back as float32 in both modes
+    # so the two scales share identical labels and differ in inputs only.
+    mid = mid.astype(np.float32, copy=False)
 
     # Drop any rows with NaNs (from rolling features — mainly the vol_window
     # burn-in at the start of the file; ema/rsi are recursive so don't drop).
@@ -718,6 +961,9 @@ def load_multi_features(
     rsi_period: int,
     train_frac: float = 1.0,
     trade_window_ms: int = 1000,
+    feature_scale: str = "raw",
+    trade_clock: str = "local",
+    trade_delay_ms=None,
 ):
     items = []
     for path in csvs:
@@ -737,6 +983,9 @@ def load_multi_features(
             rsi_period,
             train_frac=train_frac,
             trade_window_ms=trade_window_ms,
+            feature_scale=feature_scale,
+            trade_clock=trade_clock,
+            trade_delay_ms=trade_delay_ms,
         )
         items.append((feats, mid))
     return items
@@ -913,11 +1162,26 @@ def main():
     set_seed(args.seed)
 
     feature_list = [f.strip() for f in args.features.split(",")]
-    swap_pairs, swap_negate_pairs, negate_channels = build_flip_spec(feature_list)
+    swap_pairs, swap_negate_pairs, negate_channels, complement_channels = build_flip_spec(
+        feature_list, args.flip_spec
+    )
     if args.augment and not args.sweep_summary:
         print(
-            f"bid-ask flip augmentation enabled  "
-            f"swap={swap_pairs}  swap_negate={swap_negate_pairs}  negate_ch={negate_channels}"
+            f"bid-ask flip augmentation enabled ({args.flip_spec})  "
+            f"swap={swap_pairs}  swap_negate={swap_negate_pairs}  "
+            f"negate_ch={negate_channels}  complement_ch={complement_channels}"
+        )
+    if args.trade_clock == "event" and not args.trade_delay_ms:
+        raise ValueError("--trade-clock event needs --trade-delay-ms; there is no default.")
+    feature_kw = dict(
+        feature_scale=args.feature_scale,
+        trade_clock=args.trade_clock,
+        trade_delay_ms=args.trade_delay_ms,
+    )
+    if not args.sweep_summary and (args.feature_scale != "raw" or args.trade_clock != "local"):
+        print(
+            f"feature pipeline: scale={args.feature_scale}  trade_clock={args.trade_clock}"
+            f"  trade_delay_ms={args.trade_delay_ms}"
         )
     if args.train_csvs:
         csvs = [c.strip() for c in args.train_csvs.split(",") if c.strip()]
@@ -938,7 +1202,7 @@ def main():
             args.ema_span,
             args.rsi_period,
             train_frac=args.train_frac,
-            trade_window_ms=args.trade_window_ms,
+            trade_window_ms=args.trade_window_ms, **feature_kw,
         )
         in_channels = train_items[0][0].shape[1]
     else:
@@ -959,7 +1223,7 @@ def main():
             args.ema_span,
             args.rsi_period,
             train_frac=args.train_frac,
-            trade_window_ms=args.trade_window_ms,
+            trade_window_ms=args.trade_window_ms, **feature_kw,
         )
         train_items = [single]
         in_channels = single[0].shape[1]
@@ -988,7 +1252,7 @@ def main():
             args.ema_span,
             args.rsi_period,
             train_frac=1.0,
-            trade_window_ms=args.trade_window_ms,
+            trade_window_ms=args.trade_window_ms, **feature_kw,
         )
         if val_items[0][0].shape[1] != in_channels:
             raise ValueError(
@@ -1022,7 +1286,7 @@ def main():
                 args.ema_span,
                 args.rsi_period,
                 train_frac=args.train_frac,
-                trade_window_ms=args.trade_window_ms,
+                trade_window_ms=args.trade_window_ms, **feature_kw,
             )
             if args.train_csvs:
                 split_idx = int(len(mid) * args.train_frac)
@@ -1053,7 +1317,7 @@ def main():
             args.ema_span,
             args.rsi_period,
             train_frac=args.train_frac,
-            trade_window_ms=args.trade_window_ms,
+            trade_window_ms=args.trade_window_ms, **feature_kw,
         )
         if args.train_csvs:
             split_idx = int(len(test_mid) * args.train_frac)
@@ -1320,6 +1584,12 @@ def main():
                     map_location=device,
                     weights_only=False,
                 )
+                diffs = config_mismatches(ckpt.get("config"), args)
+                if diffs:
+                    raise ValueError(
+                        "--resume-ckpt was trained with a different input pipeline: "
+                        + "; ".join(diffs)
+                    )
                 model.load_state_dict(ckpt["model"])
                 optimizer.load_state_dict(ckpt["optimizer"])
                 best_score = ckpt["best_score"]
@@ -1346,7 +1616,10 @@ def main():
                     x = x.to(device)
                     y = y.to(device)
                     if args.augment:
-                        x, y = bid_ask_flip_batch(x, y, swap_pairs, swap_negate_pairs, negate_channels)
+                        x, y = bid_ask_flip_batch(
+                            x, y, swap_pairs, swap_negate_pairs, negate_channels,
+                            complement_channels,
+                        )
                     optimizer.zero_grad()
                     logits = model(x)
                     loss = criterion(logits, y)
@@ -1440,7 +1713,7 @@ def main():
                             f"{args.min_trades_frac:.4f}; {args.early_stop_metric} ignored for selection"
                         )
 
-                if effective_score > best_score + 1e-6:
+                if effective_score > best_score + args.min_delta:
                     best_score = effective_score
                     best_epoch = epoch
                     best_metrics = {
@@ -1476,6 +1749,10 @@ def main():
                             "best_metrics": best_metrics,
                             "best_state": best_state,
                             "no_improve": no_improve,
+                            # How the inputs were built. Evaluation refuses a
+                            # checkpoint whose config disagrees with its own
+                            # arguments (tools/tau_sweep.py).
+                            "config": run_config(args),
                         },
                         args.save_ckpt,
                     )

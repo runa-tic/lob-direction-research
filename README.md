@@ -85,6 +85,31 @@ python tools/tau_sweep.py \
   --features <same as training> --fee-bp 4.4 --taus 0,0.5,0.6,0.7,0.8
 ```
 
+**Input-pipeline switches.** `--feature-scale`, `--trade-clock` and `--trade-delay-ms`
+are taken by the trainer, `retrain.py` and `tau_sweep.py`, and a sweep must repeat
+the values its checkpoint was trained with. `--flip-spec`, `--seed` and `--min-delta`
+are training-side only (trainer and `retrain.py`).
+
+| switch | default | what it does |
+|---|---|---|
+| `--feature-scale raw\|bp` | `raw` | `bp` expresses price offsets, spread, microprice, vol, ema, funding, oi, mark and trade_vwap in basis points and computes them in float64. Under `raw` those channels are fractions of 1e-7 to 1e-4 next to size and imbalance channels of order 1, and at a price near 1e5 float32 rounding is a visible part of the top-of-book values. |
+| `--flip-spec fixed\|legacy` | `fixed` | Which features the bid-ask flip augmentation mirrors. `legacy` leaves microprice, ema and rsi unflipped while the label flips. |
+| `--trade-clock local\|event` | `local` | `event` re-times the trade tape to exchange time plus `--trade-delay-ms` (no default; one number, or `venue:ms,...` where an unnamed venue keeps the local clock), for tapes that were polled in batches. An emulation, free of look-ahead only if the delay is at least the real feed latency. |
+| `--seed`, `--min-delta` | `42`, `1e-6` | Passed through by `retrain.py`; non-default seeds and variants get their own checkpoint name. |
+
+Every result reported in this README was produced before these switches existed.
+To train the same way now, pass `--flip-spec legacy`; `--feature-scale raw` and
+`--trade-clock local` are the defaults.
+New checkpoints store their input config, and `tau_sweep.py` refuses to evaluate
+a checkpoint with arguments that disagree with it; a checkpoint without a stored
+config is treated as `raw` / `local`.
+
+**Tests** (synthetic books, no recordings needed):
+
+```
+python -m pytest tests -q
+```
+
 **Label-geometry diagonal** (one model per horizon×deadband cell, then sweep each):
 
 ```

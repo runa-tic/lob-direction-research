@@ -96,6 +96,21 @@ def main() -> int:
                         "2026-08-05: 26 epochs walked trade_rate 0.387 -> 0.026 with cost_epnl "
                         "'improving' monotonically to -0.109 while gross fell 0.089 -> 0.003bp. "
                         "A floor (~0.05) disqualifies those epochs. 0.0 = off (trainer default).")
+    p.add_argument("--seed", type=int, default=42,
+                   help="Random seed passed to the trainer. Run several to see how much "
+                        "of a difference between two variants is initialisation noise.")
+    p.add_argument("--min-delta", type=float, default=1e-6,
+                   help="Smallest gain in the selection metric that counts as a new best epoch.")
+    p.add_argument("--feature-scale", default="raw", choices=["raw", "bp"],
+                   help="'bp' puts the relative-price channels in basis points (float64 "
+                        "arithmetic). 'raw' is the scale of every earlier checkpoint.")
+    p.add_argument("--flip-spec", default="fixed", choices=["fixed", "legacy"],
+                   help="'legacy' reproduces the flip augmentation of earlier runs, which "
+                        "left microprice, ema and rsi unflipped.")
+    p.add_argument("--trade-clock", default="local", choices=["local", "event"],
+                   help="'event' re-times the trade tape to exchange time plus --trade-delay-ms.")
+    p.add_argument("--trade-delay-ms", default=None,
+                   help="Feed delay for --trade-clock event: one number or 'venue:ms,...'.")
     p.add_argument("--no-augment", action="store_true", help="Disable bid-ask flip augmentation.")
     p.add_argument("--no-prior-init", action="store_true",
                    help="Skip log-prior init of the output bias (default initializes — recommended).")
@@ -179,9 +194,21 @@ def main() -> int:
     # Multi-date pools get a date-span suffix so they don't clobber single-day ckpts.
     date_tag = f"_{len(train_dates)}d{train_dates[0]}-{train_dates[-1]}" if len(train_dates) > 1 else ""
     tag_suffix = f"_{args.tag}" if args.tag else ""
+    # Non-default pipeline variants and seeds get their own file, so a seed sweep or
+    # a raw-vs-bp A/B cannot overwrite one another. Default runs keep the old name.
+    variant = ""
+    if args.feature_scale != "raw":
+        variant += f"_{args.feature_scale}"
+    if args.trade_clock != "local":
+        variant += "_evt"
+    if args.flip_spec != "fixed":
+        variant += f"_flip{args.flip_spec}"
+    if args.seed != 42:
+        variant += f"_s{args.seed}"
     ckpt_name = (
         f"pool_{asset_tag}_{venue_tag}_perp_"
-        f"{h_s}s_{args.deadband_bp:.0f}bp_l{args.levels}_ts{args.time_steps}{date_tag}{tag_suffix}.ckpt"
+        f"{h_s}s_{args.deadband_bp:.0f}bp_l{args.levels}_ts{args.time_steps}"
+        f"{date_tag}{variant}{tag_suffix}.ckpt"
     )
     ckpt_dir = Path(args.ckpt_dir) if args.ckpt_dir else Path(args.thesis_dir)
     ckpt_path = ckpt_dir / ckpt_name
@@ -210,8 +237,15 @@ def main() -> int:
         "--early-stop-metric", args.early_stop_metric,
         "--fee-bp", str(args.fee_bp),
         "--min-trades-frac", str(args.min_trades_frac),
+        "--seed", str(args.seed),
+        "--min-delta", str(args.min_delta),
+        "--feature-scale", args.feature_scale,
+        "--flip-spec", args.flip_spec,
+        "--trade-clock", args.trade_clock,
         "--save-ckpt", str(ckpt_path),
     ]
+    if args.trade_delay_ms:
+        cmd.extend(["--trade-delay-ms", str(args.trade_delay_ms)])
     if val_csv_paths:
         cmd.extend(["--val-csvs", ",".join(str(p) for p in val_csv_paths)])
     if not args.no_augment:

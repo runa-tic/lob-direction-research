@@ -99,7 +99,7 @@ def main():
     ys = []
     ps = []
     with torch.no_grad():
-        for x, y in loader:
+        for x, y, *_ in loader:  # the dataset also yields the realised move
             x = x.to(device)
             preds = torch.argmax(model(x), dim=1).cpu().numpy()
             ps.append(preds)
